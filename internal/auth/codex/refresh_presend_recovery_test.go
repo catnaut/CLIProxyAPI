@@ -9,9 +9,11 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
@@ -400,4 +402,184 @@ func TestJournalRefreshTreatsPeerReleasedClaimAsPreSendRetryable(t *testing.T) {
 	if errSecond != nil || got != "rotated" {
 		t.Fatalf("second attempt after peer release: got=%q, err=%v", got, errSecond)
 	}
+}
+
+type writeFailConn struct {
+	net.Conn
+	failNextWrite *atomic.Bool
+	partialBytes  int
+}
+
+func (c *writeFailConn) Write(p []byte) (int, error) {
+	if c.failNextWrite.CompareAndSwap(true, false) {
+		if c.partialBytes > 0 {
+			n := c.partialBytes
+			if n > len(p) {
+				n = len(p)
+			}
+			return n, &net.OpError{Op: "write", Net: "tcp", Err: syscall.EPIPE}
+		}
+		return 0, &net.OpError{Op: "write", Net: "tcp", Err: syscall.EPIPE}
+	}
+	return c.Conn.Write(p)
+}
+
+func TestSIWCRefreshReleasesClaimAfterZeroByteReusedConnFailure(t *testing.T) {
+	resetCodexRefreshGroupForTest()
+	t.Cleanup(resetCodexRefreshGroupForTest)
+
+	t.Run("reused_pooled_conn_zero_byte_write_releases_claim", func(t *testing.T) {
+		resetCodexRefreshGroupForTest()
+		var serverCalls atomic.Int32
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			n := serverCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if n == 1 {
+				_, _ = io.WriteString(w, `{"access_token":"siwc-warm","refresh_token":"siwc-grant-2","expires_in":3600,"scope":"openid chatgpt.tokens.use.direct"}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"access_token":"siwc-recovered","refresh_token":"siwc-grant-3","expires_in":3600,"scope":"openid chatgpt.tokens.use.direct"}`)
+		}))
+		t.Cleanup(server.Close)
+
+		previousEndpoint := siwcTokenEndpointURL
+		siwcTokenEndpointURL = strings.TrimRight(server.URL, "/") + "/api/accounts/oauth/token"
+		t.Cleanup(func() { siwcTokenEndpointURL = previousEndpoint })
+
+		var failNextWrite atomic.Bool
+		var dials atomic.Int32
+		transport := newRedirectedTransport(t, server, func(ctx context.Context, network, targetAddr string) (net.Conn, error) {
+			var dialer net.Dialer
+			conn, errDial := dialer.DialContext(ctx, network, targetAddr)
+			if errDial != nil {
+				return nil, errDial
+			}
+			if dials.Add(1) == 1 {
+				return &writeFailConn{Conn: conn, failNextWrite: &failNextWrite}, nil
+			}
+			return conn, nil
+		})
+		transport.ForceAttemptHTTP2 = false
+		transport.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+
+		cfg := &config.Config{AuthDir: t.TempDir()}
+		auth := NewCodexAuth(cfg)
+		auth.httpClient.Transport = transport
+
+		// Request 1 warms a pooled HTTP/1.1 keep-alive connection.
+		warm, errWarm := auth.RefreshSIWCTokens(context.Background(), "siwc-grant-1", "oaiapp_pool", "550e8400-e29b-41d4-a716-446655440000")
+		if errWarm != nil || warm == nil || warm.RefreshToken != "siwc-grant-2" {
+			t.Fatalf("warm-up refresh failed: tokens=%+v, err=%v", warm, errWarm)
+		}
+
+		// Inject a zero-byte write failure (nothingWrittenError) on the reused pooled connection.
+		failNextWrite.Store(true)
+		_, errSecond := auth.RefreshSIWCTokens(context.Background(), "siwc-grant-2", "oaiapp_pool", "550e8400-e29b-41d4-a716-446655440000")
+		if errSecond == nil || !IsRefreshPreSendError(errSecond) || IsRefreshOutcomeUnknown(errSecond) {
+			t.Fatalf("zero-byte pooled write failure must be RefreshPreSendError, got: %v", errSecond)
+		}
+		if serverCalls.Load() != 1 {
+			t.Fatalf("server calls after zero-byte failure = %d, want 1", serverCalls.Load())
+		}
+
+		// Because the journal claim was released, retrying the same grant succeeds on a fresh connection.
+		recovered, errThird := auth.RefreshSIWCTokens(context.Background(), "siwc-grant-2", "oaiapp_pool", "550e8400-e29b-41d4-a716-446655440000")
+		if errThird != nil || recovered == nil || recovered.AccessToken != "siwc-recovered" {
+			t.Fatalf("retry after zero-byte pooled failure failed: tokens=%+v, err=%v", recovered, errThird)
+		}
+		if serverCalls.Load() != 2 {
+			t.Fatalf("server calls after recovery = %d, want 2", serverCalls.Load())
+		}
+	})
+
+	t.Run("reused_pooled_conn_partial_write_stays_unknown_outcome", func(t *testing.T) {
+		resetCodexRefreshGroupForTest()
+		var serverCalls atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			serverCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"siwc-warm","refresh_token":"siwc-partial-2","expires_in":3600,"scope":"openid chatgpt.tokens.use.direct"}`)
+		}))
+		t.Cleanup(server.Close)
+
+		previousEndpoint := siwcTokenEndpointURL
+		siwcTokenEndpointURL = strings.TrimRight(server.URL, "/") + "/api/accounts/oauth/token"
+		t.Cleanup(func() { siwcTokenEndpointURL = previousEndpoint })
+
+		parsed, errParse := url.Parse(server.URL)
+		if errParse != nil {
+			t.Fatal(errParse)
+		}
+		var failNextWrite atomic.Bool
+		var dials atomic.Int32
+		transport := &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				var dialer net.Dialer
+				conn, errDial := dialer.DialContext(ctx, network, parsed.Host)
+				if errDial != nil {
+					return nil, errDial
+				}
+				if dials.Add(1) == 1 {
+					return &writeFailConn{Conn: conn, failNextWrite: &failNextWrite, partialBytes: 1}, nil
+				}
+				return conn, nil
+			},
+		}
+		t.Cleanup(transport.CloseIdleConnections)
+
+		cfg := &config.Config{AuthDir: t.TempDir()}
+		auth := NewCodexAuth(cfg)
+		auth.httpClient.Transport = transport
+
+		if _, errWarm := auth.RefreshSIWCTokens(context.Background(), "siwc-partial-1", "oaiapp_partial", "550e8400-e29b-41d4-a716-446655440000"); errWarm != nil {
+			t.Fatalf("warm-up failed: %v", errWarm)
+		}
+
+		failNextWrite.Store(true)
+		_, errSecond := auth.RefreshSIWCTokens(context.Background(), "siwc-partial-2", "oaiapp_partial", "550e8400-e29b-41d4-a716-446655440000")
+		if !IsRefreshOutcomeUnknown(errSecond) || IsRefreshPreSendError(errSecond) {
+			t.Fatalf("partial write on reused conn must remain RefreshOutcomeUnknownError, got: %v", errSecond)
+		}
+	})
+
+	t.Run("custom_roundtripper_reused_prewrite_error_releases_claim", func(t *testing.T) {
+		resetCodexRefreshGroupForTest()
+		var attempts atomic.Int32
+		auth := &CodexAuth{
+			httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				n := attempts.Add(1)
+				trace := httptrace.ContextClientTrace(req.Context())
+				if n == 1 {
+					if trace != nil {
+						if trace.GotConn != nil {
+							trace.GotConn(httptrace.GotConnInfo{Reused: true})
+						}
+						if trace.WroteRequest != nil {
+							trace.WroteRequest(httptrace.WroteRequestInfo{Err: syscall.EPIPE})
+						}
+					}
+					return nil, syscall.EPIPE
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"access_token":"siwc-ok","refresh_token":"siwc-next","expires_in":3600,"scope":"openid chatgpt.tokens.use.direct"}`)),
+					Request:    req,
+				}, nil
+			})},
+		}
+		auth.SetRefreshJournal(&memoryRefreshJournal{})
+
+		_, errFirst := auth.RefreshSIWCTokens(context.Background(), "siwc-rt-grant", "oaiapp_rt", "550e8400-e29b-41d4-a716-446655440000")
+		if !IsRefreshPreSendError(errFirst) || IsRefreshOutcomeUnknown(errFirst) {
+			t.Fatalf("reused pre-write RoundTripper failure must be RefreshPreSendError, got: %v", errFirst)
+		}
+		tokens, errSecond := auth.RefreshSIWCTokens(context.Background(), "siwc-rt-grant", "oaiapp_rt", "550e8400-e29b-41d4-a716-446655440000")
+		if errSecond != nil || tokens == nil || tokens.AccessToken != "siwc-ok" {
+			t.Fatalf("retry after reused pre-write failure failed: tokens=%+v, err=%v", tokens, errSecond)
+		}
+		if attempts.Load() != 2 {
+			t.Fatalf("attempts = %d, want 2", attempts.Load())
+		}
+	})
 }

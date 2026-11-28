@@ -348,13 +348,67 @@ func isTypedPreConnectRefreshError(err error) bool {
 	return errors.As(err, &opErr) && opErr != nil && opErr.Op == "dial"
 }
 
-// doRefreshRequest forbids 307/308 redirects from silently replaying a POST body
-// and classifies errors that occurred strictly before a connection could carry
-// any request bytes.
+var errRefreshZeroBytesWritten = errors.New("refresh request aborted before any bytes were written")
+
+func hasHeaderKey(h http.Header, name string) bool {
+	if h == nil {
+		return false
+	}
+	if _, ok := h[name]; ok {
+		return true
+	}
+	for k := range h {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+type refreshZeroByteProbeTransport struct {
+	base             http.RoundTripper
+	sawResponse      *atomic.Bool
+	sawZeroByteRetry *atomic.Bool
+}
+
+func (t *refreshZeroByteProbeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	roundTripReq := req
+	_, isStdTransport := t.base.(*http.Transport)
+	if isStdTransport && req != nil && req.Method == http.MethodPost &&
+		!hasHeaderKey(req.Header, "Idempotency-Key") && !hasHeaderKey(req.Header, "X-Idempotency-Key") {
+		// Attach a sentinel GetBody strictly inside net/http.*Transport.RoundTrip while
+		// keeping req.GetBody == nil on the outer http.Client request (so 307/308 redirects
+		// never invoke GetBody, and arbitrary custom RoundTrippers never see it).
+		// On a non-idempotent POST without Idempotency-Key/X-Idempotency-Key, stdlib
+		// *http.Transport invokes GetBody ONLY when it has proven zero request bytes were
+		// processed (HTTP/1.1 nothingWrittenError on a reused connection, or HTTP/2
+		// pre-processing retryable errors). Returning the sentinel aborts any internal
+		// replay and surfaces a provable pre-send signal.
+		cloned := *req
+		cloned.GetBody = func() (io.ReadCloser, error) {
+			if t.sawResponse.Load() {
+				return nil, errors.New("refresh request body cannot be replayed after response")
+			}
+			t.sawZeroByteRetry.Store(true)
+			return nil, errRefreshZeroBytesWritten
+		}
+		roundTripReq = &cloned
+	}
+	resp, err := t.base.RoundTrip(roundTripReq)
+	if err == nil && resp != nil {
+		t.sawResponse.Store(true)
+	}
+	return resp, err
+}
+
+// doRefreshRequest forbids 307/308 redirects and silent transport replays of a POST
+// body, while classifying failures that provably sent zero bytes on the wire
+// (including Go's nothingWrittenError on a dead reused connection) as pre-send.
 func (o *CodexAuth) doRefreshRequest(req *http.Request) (*http.Response, error) {
-	var sawPreConn, sawConnReady, sawBodyRead atomic.Bool
+	var sawPreConn, sawConnReady, sawBodyRead, sawReusedConn, sawWroteHeaderField, sawWroteHeaders, sawWroteOK, sawResponse, sawZeroByteRetry atomic.Bool
 	if req != nil {
-		// Prevent net/http.Transport from internally replaying the POST body across connections.
+		// Keep GetBody nil on the outer http.Client request so 307/308 redirects
+		// return the redirect response without attempting body replay.
 		req.GetBody = nil
 		if req.Body != nil && req.Body != http.NoBody {
 			req.Body = &refreshBodyReadTracker{body: req.Body, readSeen: &sawBodyRead}
@@ -364,10 +418,26 @@ func (o *CodexAuth) doRefreshRequest(req *http.Request) (*http.Response, error) 
 			DNSStart:          func(httptrace.DNSStartInfo) { sawPreConn.Store(true) },
 			ConnectStart:      func(string, string) { sawPreConn.Store(true) },
 			TLSHandshakeStart: func() { sawPreConn.Store(true) },
-			GotConn:           func(httptrace.GotConnInfo) { sawConnReady.Store(true) },
-			WroteHeaderField:  func(string, []string) { sawConnReady.Store(true) },
-			WroteHeaders:      func() { sawConnReady.Store(true) },
-			WroteRequest:      func(httptrace.WroteRequestInfo) { sawConnReady.Store(true) },
+			GotConn: func(info httptrace.GotConnInfo) {
+				sawConnReady.Store(true)
+				if info.Reused {
+					sawReusedConn.Store(true)
+				}
+			},
+			WroteHeaderField: func(string, []string) {
+				sawConnReady.Store(true)
+				sawWroteHeaderField.Store(true)
+			},
+			WroteHeaders: func() {
+				sawConnReady.Store(true)
+				sawWroteHeaders.Store(true)
+			},
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				sawConnReady.Store(true)
+				if info.Err == nil {
+					sawWroteOK.Store(true)
+				}
+			},
 		}
 		req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
 	}
@@ -375,11 +445,28 @@ func (o *CodexAuth) doRefreshRequest(req *http.Request) (*http.Response, error) 
 	if o != nil && o.httpClient != nil {
 		client = *o.httpClient
 	}
+	baseTransport := client.Transport
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport
+	}
+	client.Transport = &refreshZeroByteProbeTransport{
+		base:             baseTransport,
+		sawResponse:      &sawResponse,
+		sawZeroByteRetry: &sawZeroByteRetry,
+	}
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, errDo := client.Do(req)
 	if errDo != nil {
-		if !sawConnReady.Load() && !sawBodyRead.Load() && (sawPreConn.Load() || isTypedPreConnectRefreshError(errDo)) {
-			return nil, &RefreshPreSendError{Stage: "connect", Cause: errDo}
+		if !sawResponse.Load() {
+			if sawZeroByteRetry.Load() && errors.Is(errDo, errRefreshZeroBytesWritten) {
+				return nil, &RefreshPreSendError{Stage: "connect", Cause: errDo}
+			}
+			if sawReusedConn.Load() && !sawWroteHeaderField.Load() && !sawWroteHeaders.Load() && !sawWroteOK.Load() && !sawBodyRead.Load() {
+				return nil, &RefreshPreSendError{Stage: "connect", Cause: errDo}
+			}
+			if !sawConnReady.Load() && !sawBodyRead.Load() && (sawPreConn.Load() || isTypedPreConnectRefreshError(errDo)) {
+				return nil, &RefreshPreSendError{Stage: "connect", Cause: errDo}
+			}
 		}
 		return nil, &RefreshOutcomeUnknownError{Stage: "transport", Cause: errDo}
 	}

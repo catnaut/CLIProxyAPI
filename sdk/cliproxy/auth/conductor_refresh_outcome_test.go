@@ -255,3 +255,79 @@ func TestClaudeAutoRefreshDeferralDoesNotClearPendingBackoffToZero(t *testing.T)
 		t.Fatalf("NextRefreshAfter = %v, want a positive backoff after %v to avoid a tight loop", updated.NextRefreshAfter, now)
 	}
 }
+
+func TestSIWCExpiredUnknownRefreshOutcomeStaysScheduledOnDemand(t *testing.T) {
+	ctx := context.Background()
+	manager := NewManager(nil, nil, nil)
+	executor := &unauthorizedRefreshExecutor{
+		id:         "codex",
+		refreshErr: codex.WrapSIWCRefreshError(&codex.RefreshOutcomeUnknownError{Stage: "transport"}),
+	}
+	manager.RegisterExecutor(executor)
+
+	now := time.Now()
+	auth := &Auth{
+		ID:       "siwc-unknown-on-demand",
+		Provider: "codex",
+		Status:   StatusActive,
+		Metadata: map[string]any{
+			"access_token": "outer-expired",
+			"expired":      now.Add(-time.Hour).Format(time.RFC3339),
+			"use_siwc":     true,
+			"siwc": map[string]any{
+				"access_token":  "siwc-expired",
+				"refresh_token": "siwc-refresh",
+				"client_id":     "oaiapp_test",
+				"expires_at":    now.Add(-time.Hour).Format(time.RFC3339),
+			},
+		},
+	}
+	if _, errRegister := manager.Register(ctx, auth); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	loop := newAuthAutoRefreshLoop(manager, refreshCheckInterval, 1)
+	manager.refreshLoop = loop
+	loop.rebuild(now)
+
+	// First on-demand call invokes executor.Refresh and records refresh_outcome_unknown.
+	beforeFirst := time.Now()
+	manager.refreshAuth(ctx, auth.ID)
+	loop.applyDirty(beforeFirst)
+
+	first, ok := manager.GetByID(auth.ID)
+	if !ok || first == nil {
+		t.Fatal("credential missing after first on-demand refresh")
+	}
+	if first.LastError == nil || first.LastError.Code != "refresh_outcome_unknown" {
+		t.Fatalf("expected refresh_outcome_unknown LastError, got %#v", first.LastError)
+	}
+	if first.NextRefreshAfter.IsZero() || !first.NextRefreshAfter.After(beforeFirst) {
+		t.Fatalf("NextRefreshAfter = %v, want future time after %v", first.NextRefreshAfter, beforeFirst)
+	}
+	if next, scheduled := loop.peek(); !scheduled || next.Before(beforeFirst) {
+		t.Fatalf("credential dropped from refresh heap after first unknown outcome: scheduled=%v next=%v", scheduled, next)
+	}
+	if executor.RefreshCalls() != 1 {
+		t.Fatalf("RefreshCalls = %d, want 1", executor.RefreshCalls())
+	}
+
+	// Second on-demand call hits the access-token-expiry pre-flight branch (already rejected grant)
+	// and must keep the credential scheduled instead of calling queueRefreshUnschedule.
+	beforeSecond := time.Now()
+	manager.refreshAuth(ctx, auth.ID)
+	loop.applyDirty(beforeSecond)
+
+	second, ok := manager.GetByID(auth.ID)
+	if !ok || second == nil {
+		t.Fatal("credential missing after second on-demand refresh")
+	}
+	if second.NextRefreshAfter.IsZero() || !second.NextRefreshAfter.After(beforeSecond) {
+		t.Fatalf("NextRefreshAfter after pre-flight = %v, want future time after %v", second.NextRefreshAfter, beforeSecond)
+	}
+	if next, scheduled := loop.peek(); !scheduled || next.Before(beforeSecond) {
+		t.Fatalf("credential unscheduled by pre-flight branch: scheduled=%v next=%v", scheduled, next)
+	}
+	if executor.RefreshCalls() != 1 {
+		t.Fatalf("pre-flight branch resubmitted rejected refresh grant: RefreshCalls = %d", executor.RefreshCalls())
+	}
+}
