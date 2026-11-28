@@ -331,6 +331,9 @@ type CodexConfig struct {
 	WebsocketCompression *bool `yaml:"websocket-compression,omitempty" json:"websocket-compression,omitempty"`
 	// UpstreamRequestCompression enables zstd request bodies for the ChatGPT Codex backend.
 	UpstreamRequestCompression bool `yaml:"upstream-request-compression" json:"upstream-request-compression"`
+	// UpstreamRequestCompressionSIWC enables opt-in zstd request bodies for Sign in with ChatGPT
+	// (SIWC) requests targeting https://api.openai.com/v1/responses. Default is false.
+	UpstreamRequestCompressionSIWC bool `yaml:"upstream-request-compression-siwc" json:"upstream-request-compression-siwc"`
 	// UpstreamRequestCompressionMinBytes defaults to 1024 when zero or negative.
 	UpstreamRequestCompressionMinBytes int `yaml:"upstream-request-compression-min-bytes,omitempty" json:"upstream-request-compression-min-bytes,omitempty"`
 	// DisableCodexCloaking disables forcing the official Codex identity headers on HTTP/SSE and WebSocket requests.

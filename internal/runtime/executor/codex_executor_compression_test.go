@@ -537,3 +537,161 @@ func TestCodexUpstreamCompression_DirectImagePayloadRewrite(t *testing.T) {
 		})
 	}
 }
+
+func codexSIWCCompressionAuth() *cliproxyauth.Auth {
+	return &cliproxyauth.Auth{
+		Metadata: map[string]any{
+			"access_token": "test-oauth",
+			"use_siwc":     true,
+			"siwc": map[string]any{
+				"access_token": "siwc-test-oauth",
+				"client_id":    "oaiapp_test",
+			},
+		},
+	}
+}
+
+func TestCodexUpstreamCompression_SIWCOptIn(t *testing.T) {
+	for _, target := range []string{"https://api.openai.com/v1/responses", "https://API.OPENAI.COM/v1/responses/compact"} {
+		t.Run(target, func(t *testing.T) {
+			cfg := &config.Config{Codex: config.CodexConfig{UpstreamRequestCompressionSIWC: true}}
+			executor := NewCodexExecutor(cfg)
+			payload := codexCompressionPayload()
+			req, upstreamBody, errCache := executor.cacheHelper(t.Context(), sdktranslator.FormatOpenAIResponse, target, cliproxyexecutor.Request{Payload: payload}, payload, codexSIWCCompressionAuth())
+			if errCache != nil {
+				t.Fatal(errCache)
+			}
+			wire := readCodexCompressionBody(t, req.Body)
+			if bytes.Equal(wire, upstreamBody) || req.Header.Get("Content-Encoding") != "zstd" {
+				t.Fatalf("expected zstd wire body for SIWC opt-in, got Content-Encoding=%q, wire equals plaintext=%v", req.Header.Get("Content-Encoding"), bytes.Equal(wire, upstreamBody))
+			}
+			if req.ContentLength != int64(len(wire)) || len(wire) >= len(upstreamBody) {
+				t.Fatalf("invalid compressed length: ContentLength=%d, wire=%d, plaintext=%d", req.ContentLength, len(wire), len(upstreamBody))
+			}
+			decoder, errDecoder := zstd.NewReader(nil)
+			if errDecoder != nil {
+				t.Fatal(errDecoder)
+			}
+			defer decoder.Close()
+			decoded, errDecode := decoder.DecodeAll(wire, nil)
+			if errDecode != nil || !bytes.Equal(decoded, upstreamBody) {
+				t.Fatalf("SIWC zstd round trip mismatch: %v", errDecode)
+			}
+		})
+	}
+}
+
+func TestCodexUpstreamCompression_SIWCGates(t *testing.T) {
+	for _, name := range []string{"default-disabled", "api-key", "non-siwc", "wrong-host", "wrong-path-prefix", "wrong-endpoint", "below-min"} {
+		t.Run(name, func(t *testing.T) {
+			cfg := &config.Config{Codex: config.CodexConfig{UpstreamRequestCompressionSIWC: true}}
+			auth := codexSIWCCompressionAuth()
+			target, payload := "https://api.openai.com/v1/responses", codexCompressionPayload()
+			switch name {
+			case "default-disabled":
+				cfg.Codex.UpstreamRequestCompression = true
+				cfg.Codex.UpstreamRequestCompressionSIWC = false
+			case "api-key":
+				auth.Attributes = map[string]string{"api_key": "sk-test"}
+			case "non-siwc":
+				auth = codexCompressionAuth()
+			case "wrong-host":
+				target = "https://example.com/v1/responses"
+			case "wrong-path-prefix":
+				target = "https://api.openai.com/v1/responses-other"
+			case "wrong-endpoint":
+				target = "https://api.openai.com/v1/chat/completions"
+			case "below-min":
+				cfg.Codex.UpstreamRequestCompressionMinBytes = len(payload) + 1
+			}
+			executor := NewCodexExecutor(cfg)
+			req, plain, errCache := executor.cacheHelper(t.Context(), sdktranslator.FormatOpenAIResponse, target, cliproxyexecutor.Request{Payload: payload}, payload, auth)
+			if errCache != nil {
+				t.Fatal(errCache)
+			}
+			if wire := readCodexCompressionBody(t, req.Body); !bytes.Equal(wire, plain) || req.Header.Get("Content-Encoding") != "" {
+				t.Fatalf("SIWC gate %q must keep plaintext, Content-Encoding=%q", name, req.Header.Get("Content-Encoding"))
+			}
+		})
+	}
+}
+
+func TestCodexExecutor_SIWCCompressionRejectedFallback(t *testing.T) {
+	for _, mode := range []string{"execute", "stream"} {
+		for _, status := range []int{http.StatusBadRequest, http.StatusUnsupportedMediaType} {
+			t.Run(mode+"/"+strconv.Itoa(status), func(t *testing.T) {
+				var encodings []string
+				var firstPlain []byte
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/v1/responses" {
+						t.Errorf("unexpected path %q, want /v1/responses", r.URL.Path)
+					}
+					encoding := r.Header.Get("Content-Encoding")
+					encodings = append(encodings, encoding)
+					wire, errRead := io.ReadAll(r.Body)
+					if errRead != nil {
+						t.Errorf("read request: %v", errRead)
+					}
+					if encoding == "zstd" {
+						decoder, errDecoder := zstd.NewReader(nil)
+						if errDecoder != nil {
+							t.Errorf("create decoder: %v", errDecoder)
+							return
+						}
+						defer decoder.Close()
+						firstPlain, errRead = decoder.DecodeAll(wire, nil)
+						if errRead != nil {
+							t.Errorf("decode request: %v", errRead)
+						}
+						w.WriteHeader(status)
+						return
+					}
+					if len(encodings) > 1 && !bytes.Equal(wire, firstPlain) {
+						t.Error("SIWC retry changed the final business payload")
+					}
+					if r.Header.Get("Authorization") != "Bearer siwc-test-oauth" {
+						t.Errorf("SIWC retry lost Authorization header: %q", r.Header.Get("Authorization"))
+					}
+					w.Header().Set("Content-Type", "text/event-stream")
+					if _, errWrite := io.WriteString(w, "data: "+codexCompletedEventBody+"\n\n"); errWrite != nil {
+						t.Errorf("write completion: %v", errWrite)
+					}
+				}))
+				defer server.Close()
+				localURL, errURL := url.Parse(server.URL)
+				if errURL != nil {
+					t.Fatal(errURL)
+				}
+				transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+					mapped := req.Clone(req.Context())
+					mapped.URL.Scheme, mapped.URL.Host = localURL.Scheme, localURL.Host
+					mapped.Host = localURL.Host
+					return http.DefaultTransport.RoundTrip(mapped)
+				})
+				ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", transport)
+				cfg := &config.Config{Codex: config.CodexConfig{UpstreamRequestCompressionSIWC: true}}
+				executor := NewCodexExecutor(cfg)
+				req := cliproxyexecutor.Request{Model: "gpt-5.4", Payload: codexCompressionPayload()}
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAIResponse}
+				if mode == "stream" {
+					result, errStream := executor.ExecuteStream(ctx, codexSIWCCompressionAuth(), req, opts)
+					if errStream != nil {
+						t.Fatal(errStream)
+					}
+					for chunk := range result.Chunks {
+						if chunk.Err != nil {
+							t.Fatal(chunk.Err)
+						}
+					}
+				} else {
+					if _, errExecute := executor.Execute(ctx, codexSIWCCompressionAuth(), req, opts); errExecute != nil {
+						t.Fatal(errExecute)
+					}
+				}
+				if len(encodings) != 2 || encodings[0] != "zstd" || encodings[1] != "" {
+					t.Fatalf("SIWC request encodings=%v, want [zstd plaintext]", encodings)
+				}
+			})
+		}
+	}
+}

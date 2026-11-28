@@ -211,11 +211,26 @@ func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.F
 		return nil, nil, errMarker
 	}
 	wireBody := rawJSON
-	if e.cfg != nil && e.cfg.Codex.UpstreamRequestCompression && auth != nil &&
-		!codexAuthUsesAPIKey(auth) && !codexUseSIWCForRequest(ctx, auth, headers) &&
+	if e.cfg != nil && (e.cfg.Codex.UpstreamRequestCompression || e.cfg.Codex.UpstreamRequestCompressionSIWC) &&
+		auth != nil && !codexAuthUsesAPIKey(auth) &&
 		len(rawJSON) >= e.cfg.Codex.RequestCompressionMinBytes() {
+		useSIWC := codexUseSIWCForRequest(ctx, auth, headers)
 		parsedURL, errParse := neturl.Parse(url)
-		if errParse == nil && strings.EqualFold(parsedURL.Hostname(), "chatgpt.com") && strings.HasPrefix(parsedURL.Path, "/backend-api/codex/") {
+		eligible := false
+		if errParse == nil {
+			if useSIWC {
+				eligible = e.cfg.Codex.UpstreamRequestCompressionSIWC &&
+					strings.EqualFold(parsedURL.Scheme, "https") &&
+					strings.EqualFold(parsedURL.Hostname(), "api.openai.com") &&
+					(parsedURL.Port() == "" || parsedURL.Port() == "443") &&
+					(parsedURL.Path == "/v1/responses" || strings.HasPrefix(parsedURL.Path, "/v1/responses/"))
+			} else {
+				eligible = e.cfg.Codex.UpstreamRequestCompression &&
+					strings.EqualFold(parsedURL.Hostname(), "chatgpt.com") &&
+					strings.HasPrefix(parsedURL.Path, "/backend-api/codex/")
+			}
+		}
+		if eligible {
 			encoder, errNewWriter := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
 			if errNewWriter == nil {
 				compressed := encoder.EncodeAll(rawJSON, nil)
@@ -223,6 +238,7 @@ func (e *CodexExecutor) cacheHelperDoc(ctx context.Context, from sdktranslator.F
 					log.Errorf("codex executor: close request encoder error: %v", errClose)
 				} else if len(compressed) < len(rawJSON) {
 					wireBody = compressed
+					log.Debugf("codex executor: compressed upstream request body (siwc=%v host=%s path=%s raw_bytes=%d zstd_bytes=%d)", useSIWC, parsedURL.Hostname(), parsedURL.Path, len(rawJSON), len(compressed))
 				}
 			}
 		}
@@ -343,7 +359,13 @@ func doCodexRequest(client *http.Client, req *http.Request, upstreamBody []byte,
 		return nil, errDecode
 	}
 	if !compressed || (resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnsupportedMediaType) {
+		if compressed && req != nil && req.URL != nil {
+			log.Debugf("codex executor: upstream zstd request completed (status=%d host=%s path=%s raw_bytes=%d)", resp.StatusCode, req.URL.Hostname(), req.URL.Path, len(upstreamBody))
+		}
 		return resp, nil
+	}
+	if req != nil && req.URL != nil {
+		log.Warnf("codex executor: upstream rejected zstd request (status=%d host=%s path=%s raw_bytes=%d); retrying uncompressed", resp.StatusCode, req.URL.Hostname(), req.URL.Path, len(upstreamBody))
 	}
 	if errClose := resp.Body.Close(); errClose != nil {
 		log.Errorf("codex executor: close rejected response body error: %v", errClose)
