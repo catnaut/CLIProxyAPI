@@ -1,9 +1,13 @@
 package management
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -37,6 +41,8 @@ type siwcBindSession struct {
 	owner        *Handler
 	manager      *coreauth.Manager
 	service      siwcOAuthService
+	standalone   bool
+	proxyURL     string
 	targetID     string
 	epoch        uint64
 	accountID    string
@@ -306,6 +312,80 @@ func (h *Handler) StartSIWCBind(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "url": authURL, "state": state, "flow": "siwc_bind", "expires_in": int(siwcBindTTL.Seconds())})
 }
 
+// StartSIWCLogin starts a standalone v8 Sign in with ChatGPT (SIWC) OAuth session
+// without requiring a pre-existing outer Codex OAuth credential file. Remote browsers
+// complete it by submitting the full loopback callback URL to /v8/management/oauth/callback.
+func (h *Handler) StartSIWCLogin(c *gin.Context) {
+	var proxyURL string
+	if c.Request != nil && c.Request.Body != nil {
+		rawBody, errRead := io.ReadAll(c.Request.Body)
+		if errRead != nil {
+			c.JSON(clienterror.HTTPStatusFromErrorOr(errRead, http.StatusBadRequest), gin.H{"error": "invalid request body"})
+			return
+		}
+		if len(bytes.TrimSpace(rawBody)) > 0 {
+			var req struct {
+				ProxyURL string `json:"proxy_url"`
+			}
+			if errJSON := json.Unmarshal(rawBody, &req); errJSON != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+				return
+			}
+			proxyURL = strings.TrimSpace(req.ProxyURL)
+		}
+	}
+	if proxyURL != "" {
+		if _, _, errBuild := proxyutil.BuildHTTPTransport(proxyURL); errBuild != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid proxy_url"})
+			return
+		}
+	}
+	h.mu.Lock()
+	cfg, manager, factory := h.cfg.CloneForRuntime(), h.authManager, h.siwcOAuthFactory
+	h.mu.Unlock()
+	if cfg == nil || manager == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "auth manager unavailable"})
+		return
+	}
+	deviceID := strings.ToLower(uuid.NewString())
+	pkce, errPKCE := codex.GeneratePKCECodes()
+	state, errState := codex.GenerateRandomBase64URL()
+	nonce, errNonce := codex.GenerateRandomBase64URL()
+	if errPKCE != nil || errState != nil || errNonce != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to initialize SIWC authorization"})
+		return
+	}
+	var service siwcOAuthService = codex.NewCodexAuthWithProxyURL(cfg, proxyURL)
+	if factory != nil {
+		service = factory(cfg, proxyURL)
+	}
+	authURL, errURL := service.GenerateSIWCAuthURL(state, nonce, deviceID, codex.SIWCRedirectURI, pkce)
+	if errURL != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate SIWC authorization URL"})
+		return
+	}
+	ctx, cancel := context.WithTimeout(PopulateAuthContext(context.Background(), c), siwcBindTTL)
+	flow := &siwcBindSession{
+		owner:      h,
+		manager:    manager,
+		service:    service,
+		standalone: true,
+		proxyURL:   proxyURL,
+		authDir:    cfg.AuthDir,
+		deviceID:   deviceID,
+		redirect:   codex.SIWCRedirectURI,
+		pkce:       pkce,
+		ctx:        ctx,
+		cancel:     cancel,
+	}
+	if !oauthSessions.registerSIWC(state, flow) {
+		cancel()
+		c.JSON(http.StatusConflict, gin.H{"error": "failed to register SIWC login session"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ok", "url": authURL, "state": state, "flow": "siwc_login", "expires_in": int(siwcBindTTL.Seconds())})
+}
+
 func (s *oauthSessionStore) registerSIWC(state string, flow *siwcBindSession) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -314,9 +394,11 @@ func (s *oauthSessionStore) registerSIWC(state string, flow *siwcBindSession) bo
 	if _, exists := s.sessions[state]; exists {
 		return false
 	}
-	for _, session := range s.sessions {
-		if session.SIWC != nil && !session.Completed && session.Status == "" && session.SIWC.manager == flow.manager && session.SIWC.targetID == flow.targetID {
-			return false
+	if !flow.standalone {
+		for _, session := range s.sessions {
+			if session.SIWC != nil && !session.SIWC.standalone && !session.Completed && session.Status == "" && session.SIWC.manager == flow.manager && session.SIWC.targetID == flow.targetID {
+				return false
+			}
 		}
 	}
 	s.sessions[state] = oauthSession{Provider: "codex", Source: oauthSessionSourceBuiltin, SIWC: flow, CreatedAt: now, ExpiresAt: now.Add(siwcBindTTL)}
@@ -436,8 +518,49 @@ func (h *Handler) handleOAuthCallbackV8(c *gin.Context, req siwcCallbackRequest)
 	}
 	flow.exchanging = true
 	flow.exchangeDone = make(chan struct{})
-	go flow.exchange(state, code, clientID)
+	if flow.standalone {
+		go flow.exchangeStandalone(state, code, clientID)
+	} else {
+		go flow.exchange(state, code, clientID)
+	}
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
+}
+
+func (flow *siwcBindSession) exchangeStandalone(state, code, clientID string) {
+	defer close(flow.exchangeDone)
+	flow.mu.Lock()
+	pkce := flow.pkce
+	flow.mu.Unlock()
+	tokenData, errExchange := flow.service.ExchangeSIWCCodeForTokens(flow.ctx, code, clientID, flow.redirect, flow.deviceID, pkce)
+	flow.mu.Lock()
+	if flow.ctx.Err() != nil || !oauthSessions.IsPending(state, "codex") {
+		flow.pkce = nil
+		flow.mu.Unlock()
+		return
+	}
+	if errExchange != nil || tokenData == nil {
+		flow.fail(state, "Failed to exchange SIWC authorization code; start a new login")
+		flow.mu.Unlock()
+		return
+	}
+	if !oauthSessions.claimSIWCCommit(state, flow) {
+		flow.cancel()
+		flow.pkce = nil
+		flow.mu.Unlock()
+		return
+	}
+	flow.pkce = nil
+	flow.mu.Unlock()
+
+	record := buildStandaloneSIWCAuthRecord(tokenData, flow.proxyURL)
+	if _, errSave := flow.owner.saveTokenRecord(flow.ctx, record); errSave != nil {
+		flow.mu.Lock()
+		flow.fail(state, "Failed to save standalone SIWC credential")
+		flow.mu.Unlock()
+		return
+	}
+	CompleteOAuthSession(state)
+	flow.cancel()
 }
 
 // fail intentionally never publishes upstream response bodies or callback values.
@@ -500,4 +623,76 @@ func (flow *siwcBindSession) exchange(state, code, clientID string) {
 	CompleteOAuthSession(state)
 	flow.cancel()
 	flow.pkce = nil
+}
+
+func buildStandaloneSIWCAuthRecord(tokenData *codex.CodexSIWCTokenData, proxyURL string) *coreauth.Auth {
+	var email, accountID, planType string
+	for _, rawJWT := range []string{tokenData.IDToken, tokenData.AccessToken} {
+		if strings.TrimSpace(rawJWT) == "" {
+			continue
+		}
+		claims, errParse := codex.ParseJWTToken(rawJWT)
+		if errParse != nil || claims == nil {
+			continue
+		}
+		if email == "" {
+			email = strings.TrimSpace(claims.GetUserEmail())
+		}
+		if accountID == "" {
+			accountID = strings.TrimSpace(claims.GetAccountID())
+		}
+		if planType == "" {
+			planType = strings.TrimSpace(claims.CodexAuthInfo.ChatgptPlanType)
+		}
+	}
+
+	hashSeed := accountID
+	if hashSeed == "" {
+		hashSeed = strings.TrimSpace(tokenData.ClientID)
+	}
+	if hashSeed == "" {
+		hashSeed = strings.TrimSpace(tokenData.DeviceID)
+	}
+	digest := sha256.Sum256([]byte(hashSeed))
+	hashID := hex.EncodeToString(digest[:])[:8]
+
+	safeEmail := strings.NewReplacer("/", "_", "\\", "_", "..", "_").Replace(email)
+	label := safeEmail
+	if label == "" {
+		label = "siwc"
+	}
+	baseName := codex.CredentialFileName(label, planType, hashID, true)
+	fileName := strings.Replace(baseName, "codex-", "codex-siwc-", 1)
+
+	metadata := map[string]any{
+		"type":     "codex",
+		"use_siwc": true,
+		"siwc":     tokenData.ToMap(),
+	}
+	if email != "" {
+		metadata["email"] = email
+	}
+	if accountID != "" {
+		metadata["account_id"] = accountID
+	}
+	if planType != "" {
+		metadata["plan_type"] = planType
+	}
+	if trimmedProxy := strings.TrimSpace(proxyURL); trimmedProxy != "" {
+		metadata["proxy_url"] = trimmedProxy
+	}
+	attrs := map[string]string{}
+	if planType != "" {
+		attrs["plan_type"] = planType
+	}
+	return &coreauth.Auth{
+		ID:         fileName,
+		Provider:   "codex",
+		FileName:   fileName,
+		Label:      label,
+		ProxyURL:   strings.TrimSpace(proxyURL),
+		Metadata:   metadata,
+		Attributes: attrs,
+		Status:     coreauth.StatusActive,
+	}
 }

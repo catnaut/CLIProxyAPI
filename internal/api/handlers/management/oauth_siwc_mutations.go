@@ -51,7 +51,7 @@ func (h *Handler) beginSIWCFileMutation(ctx context.Context, path string) func()
 	now := time.Now()
 	for state, session := range oauthSessions.sessions {
 		flow := session.SIWC
-		if flow == nil || flow.owner != h || session.Completed || session.Status != "" || !sameSIWCMutationPath(path, flow.path) {
+		if flow == nil || flow.standalone || flow.owner != h || session.Completed || session.Status != "" || !sameSIWCMutationPath(path, flow.path) {
 			continue
 		}
 		// Even identical reuploads invalidate the old authorization intent.
