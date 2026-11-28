@@ -355,9 +355,11 @@ func (h *Handler) StartSIWCLogin(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to initialize SIWC authorization"})
 		return
 	}
-	var service siwcOAuthService = codex.NewCodexAuthWithProxyURL(cfg, proxyURL)
+	var service siwcOAuthService
 	if factory != nil {
 		service = factory(cfg, proxyURL)
+	} else {
+		service = codex.NewCodexAuthWithProxyURL(cfg, proxyURL)
 	}
 	authURL, errURL := service.GenerateSIWCAuthURL(state, nonce, deviceID, codex.SIWCRedirectURI, pkce)
 	if errURL != nil {
@@ -528,13 +530,21 @@ func (h *Handler) handleOAuthCallbackV8(c *gin.Context, req siwcCallbackRequest)
 
 func (flow *siwcBindSession) exchangeStandalone(state, code, clientID string) {
 	defer close(flow.exchangeDone)
+	defer flow.cancel()
 	flow.mu.Lock()
 	pkce := flow.pkce
+	flow.pkce = nil
 	flow.mu.Unlock()
 	tokenData, errExchange := flow.service.ExchangeSIWCCodeForTokens(flow.ctx, code, clientID, flow.redirect, flow.deviceID, pkce)
 	flow.mu.Lock()
-	if flow.ctx.Err() != nil || !oauthSessions.IsPending(state, "codex") {
-		flow.pkce = nil
+	if flow.ctx.Err() != nil {
+		if oauthSessions.IsPending(state, "codex") {
+			flow.fail(state, "SIWC authorization session expired; start a new login")
+		}
+		flow.mu.Unlock()
+		return
+	}
+	if !oauthSessions.IsPending(state, "codex") {
 		flow.mu.Unlock()
 		return
 	}
@@ -544,23 +554,23 @@ func (flow *siwcBindSession) exchangeStandalone(state, code, clientID string) {
 		return
 	}
 	if !oauthSessions.claimSIWCCommit(state, flow) {
-		flow.cancel()
-		flow.pkce = nil
 		flow.mu.Unlock()
 		return
 	}
-	flow.pkce = nil
 	flow.mu.Unlock()
 
-	record := buildStandaloneSIWCAuthRecord(tokenData, flow.proxyURL)
-	if _, errSave := flow.owner.saveTokenRecord(flow.ctx, record); errSave != nil {
+	record := buildStandaloneSIWCAuthRecord(tokenData, flow.deviceID, flow.proxyURL)
+	// Preserve context values across commit without letting the login TTL abort
+	// an already-claimed persistence and live registration step partway through.
+	commitCtx, cancelCommit := context.WithTimeout(context.WithoutCancel(flow.ctx), 30*time.Second)
+	defer cancelCommit()
+	if _, errSave := flow.owner.saveTokenRecord(commitCtx, record); errSave != nil {
 		flow.mu.Lock()
 		flow.fail(state, "Failed to save standalone SIWC credential")
 		flow.mu.Unlock()
 		return
 	}
 	CompleteOAuthSession(state)
-	flow.cancel()
 }
 
 // fail intentionally never publishes upstream response bodies or callback values.
@@ -625,7 +635,31 @@ func (flow *siwcBindSession) exchange(state, code, clientID string) {
 	flow.pkce = nil
 }
 
-func buildStandaloneSIWCAuthRecord(tokenData *codex.CodexSIWCTokenData, proxyURL string) *coreauth.Auth {
+func sanitizeStandaloneSIWCFilePart(raw string, maxLen int) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(raw), maxLen))
+	for _, r := range raw {
+		if b.Len() >= maxLen {
+			break
+		}
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '@' || r == '.' || r == '-' || r == '_' || r == '+' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	cleaned := strings.Trim(b.String(), "._-")
+	for strings.Contains(cleaned, "..") {
+		cleaned = strings.ReplaceAll(cleaned, "..", "_")
+	}
+	return cleaned
+}
+
+func buildStandaloneSIWCAuthRecord(tokenData *codex.CodexSIWCTokenData, fallbackDeviceID, proxyURL string) *coreauth.Auth {
 	var email, accountID, planType string
 	for _, rawJWT := range []string{tokenData.IDToken, tokenData.AccessToken} {
 		if strings.TrimSpace(rawJWT) == "" {
@@ -648,21 +682,27 @@ func buildStandaloneSIWCAuthRecord(tokenData *codex.CodexSIWCTokenData, proxyURL
 
 	hashSeed := accountID
 	if hashSeed == "" {
-		hashSeed = strings.TrimSpace(tokenData.ClientID)
+		hashSeed = email
 	}
 	if hashSeed == "" {
 		hashSeed = strings.TrimSpace(tokenData.DeviceID)
 	}
+	if hashSeed == "" {
+		hashSeed = strings.TrimSpace(fallbackDeviceID)
+	}
 	digest := sha256.Sum256([]byte(hashSeed))
 	hashID := hex.EncodeToString(digest[:])[:8]
 
-	safeEmail := strings.NewReplacer("/", "_", "\\", "_", "..", "_").Replace(email)
-	label := safeEmail
-	if label == "" {
-		label = "siwc"
+	safeLabel := sanitizeStandaloneSIWCFilePart(email, 96)
+	if safeLabel == "" {
+		safeLabel = "siwc"
 	}
-	baseName := codex.CredentialFileName(label, planType, hashID, true)
-	fileName := strings.Replace(baseName, "codex-", "codex-siwc-", 1)
+	safePlan := sanitizeStandaloneSIWCFilePart(planType, 32)
+	baseName := codex.CredentialFileName(safeLabel, safePlan, hashID, true)
+	fileName := "codex-siwc-" + strings.TrimPrefix(baseName, "codex-")
+	if filepath.Base(fileName) != fileName || strings.ContainsAny(fileName, "/\\\x00") || strings.Contains(fileName, "..") {
+		fileName = fmt.Sprintf("codex-siwc-%s.json", hashID)
+	}
 
 	metadata := map[string]any{
 		"type":     "codex",
@@ -689,7 +729,7 @@ func buildStandaloneSIWCAuthRecord(tokenData *codex.CodexSIWCTokenData, proxyURL
 		ID:         fileName,
 		Provider:   "codex",
 		FileName:   fileName,
-		Label:      label,
+		Label:      safeLabel,
 		ProxyURL:   strings.TrimSpace(proxyURL),
 		Metadata:   metadata,
 		Attributes: attrs,

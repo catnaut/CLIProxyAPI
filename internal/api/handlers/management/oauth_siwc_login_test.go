@@ -187,3 +187,24 @@ func TestStartSIWCLoginStandaloneFlow(t *testing.T) {
 		t.Fatalf("GetSIWCStatus = %d %s, want valid", wStatus.Code, wStatus.Body.String())
 	}
 }
+
+func TestBuildStandaloneSIWCAuthRecordSanitizesClaims(t *testing.T) {
+	idToken := makeSIWCTestJWT(t, map[string]any{
+		"email": "../../etc/passwd\x00" + strings.Repeat("a", 200),
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_plan_type": "/../../../../tmp/pwn",
+		},
+	})
+	rec := buildStandaloneSIWCAuthRecord(&codex.CodexSIWCTokenData{
+		AccessToken:  "access",
+		RefreshToken: "refresh",
+		IDToken:      idToken,
+		ClientID:     "oaiapp_shared",
+	}, "550e8400-e29b-41d4-a716-446655440000", "")
+	if filepath.Base(rec.FileName) != rec.FileName || strings.ContainsAny(rec.FileName, "/\\\x00") || strings.Contains(rec.FileName, "..") || len(rec.FileName) > 200 {
+		t.Fatalf("unsafe filename generated: %q", rec.FileName)
+	}
+	if !strings.HasPrefix(rec.FileName, "codex-siwc-") || !strings.HasSuffix(rec.FileName, ".json") {
+		t.Fatalf("unexpected filename format: %q", rec.FileName)
+	}
+}
